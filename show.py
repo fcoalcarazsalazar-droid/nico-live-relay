@@ -95,7 +95,9 @@ def start_decoder(path, loop):
             "-map", "0:a", "-f", "s16le", "-ar", "44100", "-ac", "2",
             f"pipe:{a_w}"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, pass_fds=(v_w, a_w))
+                            stderr=open(os.path.join(BASE, "decoder-ffmpeg.log"),
+                                        "ab"),
+                            pass_fds=(v_w, a_w))
     os.close(v_w)
     os.close(a_w)
     return proc, v_r, a_r
@@ -156,7 +158,9 @@ def start_encoder(rtmp=None, outfile=None, relay=None, relay_token="",
         cmd += ["-f", "mp4", "-movflags", "+faststart", outfile]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, pass_fds=(a_r,))
+                            stderr=open(os.path.join(BASE, "encoder-ffmpeg.log"),
+                                        "ab"),
+                            pass_fds=(a_r,))
     os.close(a_r)
     return proc, a_w
 
@@ -200,7 +204,15 @@ def play_file(path, loop, nombre, t0, frame_counter, enc_proc, enc_audio_w,
 
 
 def audio_thread(enc_audio_w, t0, max_frames):
-    """Bombea el audio de la fuente actual, al mismo reloj que el video."""
+    """Bombea el audio de la fuente actual, al mismo reloj que el video.
+
+    NUNCA se bloquea esperando audio del decoder: si no hay datos
+    listos en ~50 ms, manda silencio. Si se bloqueara, el encoder se
+    queda esperando audio, deja de leer video, el hilo de video se
+    bloquea escribiendo, el decoder se bloquea y todo se para
+    (deadlock visto en el Codespace 11-dic 10:57: show.py en
+    pipe_write, encoder en pipe_read, decoder en futex, 0% CPU)."""
+    import select
     n = 0
     gen = -1
     a_r = None
@@ -212,6 +224,20 @@ def audio_thread(enc_audio_w, t0, max_frames):
             gen, a_r = g, cur_a
         if a_r is None:
             time.sleep(0.05)
+            continue
+        r, _, _ = select.select([a_r], [], [], 0.05)
+        if not r:
+            # Sin audio listo (decoder atorado o cambio de fuente):
+            # silencio para que el encoder no se pare esperando audio.
+            try:
+                os.write(enc_audio_w, SILENCE)
+            except OSError:
+                return
+            n += 1
+            target = t0 + n / FPS
+            dt = target - time.monotonic()
+            if dt > 0:
+                time.sleep(dt)
             continue
         ab = read_exact(a_r, AUDIO_PER_FRAME)
         if ab is None:
@@ -303,7 +329,7 @@ def run_show(enc_proc, enc_audio_w, max_frames, apertura_dir):
 
 
 def main():
-    global stop, COLA
+    global stop, COLA, LOOP
     ap = argparse.ArgumentParser()
     ap.add_argument("--rtmp-url", default="")
     ap.add_argument("--key", default="")
@@ -323,6 +349,12 @@ def main():
                     "(stream.m3u8 + segmentos). Úsalo con upload-hls.py "
                     "para subir al relay; evita el PUT HTTP de ffmpeg, "
                     "que se cuelga por el proxy.")
+    ap.add_argument("--loop", default="",
+                    help="Loop de espera (mp4 vertical 720x1280). Por "
+                    "defecto loop-espera.mp4. Cámbialo por show "
+                    "(Nico: loop-espera.mp4, Emprender: "
+                    "loop-espera-emprender.mp4) para reusar el mismo "
+                    "show en varios canales.")
     ap.add_argument("--salida", default="", help="archivo local (prueba)")
     ap.add_argument("--max-segundos", type=int, default=0)
     ap.add_argument("--cola", default=COLA)
@@ -354,6 +386,11 @@ def main():
         print(f"ERROR: falta {LOOP} (corre build_visuales.py)",
               file=sys.stderr)
         sys.exit(2)
+    if a.loop:
+        LOOP = a.loop if os.path.isabs(a.loop) else os.path.join(BASE, a.loop)
+        if not os.path.exists(LOOP):
+            print(f"ERROR: falta el loop {LOOP}", file=sys.stderr)
+            sys.exit(2)
     os.makedirs(a.cola, exist_ok=True)
     COLA = a.cola
     os.makedirs(a.apertura, exist_ok=True)
