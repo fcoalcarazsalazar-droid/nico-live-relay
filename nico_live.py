@@ -97,6 +97,22 @@ def nombre_corto(autor):
     return a[:12]
 
 
+def limpiar_texto(texto):
+    """Limpia la respuesta de Gemini para que la voz la lea natural:
+    sin markdown, sin URLs, sin caracteres raros que la voz lee como
+    'códigos y diagonales' (2026-12-11)."""
+    t = texto or ""
+    # Primero enlaces markdown [texto](url) -> texto (antes de quitar URLs)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    # Quita URLs sueltas
+    t = re.sub(r"https?://\S+|www\.\S+", "", t)
+    # Quita marcas y caracteres que la voz lee raro: * _ ` # < > | \ / ~ ^ { } [ ]
+    t = re.sub(r"[*_`#<>|\\/~^}{}\[\]]+", "", t)
+    # Colapsa espacios
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
 class NicoLive:
     def __init__(self, args):
         self.args = args
@@ -167,11 +183,15 @@ class NicoLive:
         # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
         # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
         # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
+        # Bitrate limitado a 1000k por salida: Studio seguía marcando "Mala"
+        # y con fotogramas descartados aun con CPU bajo, por ancho de banda
+        # de subida limitado; la imagen fija no necesita más.
         if self.args.solo_vertical or self.args.sin_stream:
             cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
                    + audio_in
                    + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
             if self.args.sin_stream:
                 cmd += ["-f", "null", "-"]
@@ -188,11 +208,13 @@ class NicoLive:
                       "-map", "[v1]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
                       "-map", "[v2out]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kh}"])
         print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
@@ -244,6 +266,7 @@ class NicoLive:
             print(f"Gemini falló: {e}", flush=True)
             return
         print(f"[{time.time()-t0:.1f}s] {autor}: {texto} -> Nico: {respuesta}", flush=True)
+        respuesta = limpiar_texto(respuesta)
         mp3 = "/tmp/nico-respuesta.mp3"
         try:
             self.hablar(respuesta, mp3)
@@ -256,7 +279,7 @@ class NicoLive:
               f"Total desde el comentario: {time.time()-t0:.1f}s", flush=True)
 
     def espontanea(self):
-        texto = SPONTANEAS[int(time.time()) % len(SPONTANEAS)]
+        texto = limpiar_texto(SPONTANEAS[int(time.time()) % len(SPONTANEAS)])
         print(f"Espontánea: {texto}", flush=True)
         mp3 = "/tmp/nico-espontanea.mp3"
         try:
