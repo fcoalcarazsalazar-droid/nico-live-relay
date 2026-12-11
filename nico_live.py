@@ -271,7 +271,7 @@ class NicoLive:
         # movimiento (boca + respiración + cabeceo) y manda más datos de video,
         # lo que ayuda al error de búfer "Mala" de YouTube.
         if usa_avatar:
-            VIDEO_FILTRO = "[0:v]"
+            VIDEO_FILTRO = "[0:v]null"
         else:
             VIDEO_FILTRO = ("[0:v]zoompan=z='1+0.08*sin(2*PI*on/450)':d=1:"
                             "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=15")
