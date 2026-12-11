@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Show en vivo SIN bombeo por pipes: cada segmento es un ffmpeg
-directo archivo -> RTMP. Robusto contra el deadlock y el short-read
-de rawvideo que tumbó a show.py (pipe_write/pipe_read, 0% CPU,
-"Invalid buffer size, packet size 65536").
+"""Show en vivo DUAL (vertical + horizontal) SIN bombeo por pipes.
+
+Cada segmento es un ffmpeg directo archivo -> RTMP. Sin pipes, sin
+deadlock, sin short-read de rawvideo (fallos que tumbaron a show.py
+con pipes).
+
+- --rtmp  : URL RTMP de la emisión VERTICAL (720x1280, la principal).
+- --rtmp2 : URL RTMP de la emisión HORIZONTAL (1280x720, con barras,
+  requerida por YouTube para habilitar el botón "Emitir").
+  Si no se pasa --rtmp2, solo se emite la vertical.
 
 Flujo: apertura (clips en orden) -> loop de espera (stream_loop -1)
 -> cuando llega un segmento a cola/, se mata el loop, se emite el
-segmento y se vuelve al loop. Cada cambio implica una reconexión
-RTMP breve (~1 s); YouTube la tolera y el live sigue.
+segmento en AMBAS emisiones a la vez y se vuelve al loop. Cada cambio
+implica una reconexión RTMP breve (~1 s); YouTube la tolera.
 
 Uso:
-  show_direct.py --rtmp rtmp://a.rtmp.youtube.com/live2/<clave>
-                 --apertura apertura-nico --cola cola
-                 --loop loop-espera.mp4
+  show.py --rtmp rtmp://a.rtmp.youtube.com/live2/<clave-vertical>
+          --rtmp2 rtmp://a.rtmp.youtube.com/live2/<clave-horizontal>
+          --apertura apertura-nico --cola cola --loop loop-espera.mp4
   (para prueba local: --salida /tmp/out.mp4 en vez de --rtmp)
 
-La clave va solo en argv; no se registra en ningún log.
+Las claves van solo en argv; no se registran en ningún log.
 """
 import argparse
 import glob
@@ -29,10 +35,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 COLA = os.path.join(BASE, "cola")
 APERTURA = os.path.join(BASE, "apertura-nico")
 LOOP = os.path.join(BASE, "loop-espera.mp4")
-W, H, FPS = 720, 1280, 30
 
 stop = False
-CUR = {"proc": None}
+CUR = {"procs": []}
 
 
 def log(msg):
@@ -42,23 +47,27 @@ def log(msg):
 def _sig(_s, _f):
     global stop
     stop = True
-    p = CUR.get("proc")
-    if p is not None and p.poll() is None:
-        try:
-            p.terminate()
-        except Exception:
-            pass
+    for p in CUR.get("procs", []):
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
 
-def ffmpeg_cmd(path, out, loop=False):
+def ffmpeg_cmd(path, out, loop=False, horizontal=False):
     cmd = ["ffmpeg", "-v", "error", "-re"]
     if loop:
         cmd += ["-stream_loop", "-1"]
     cmd += ["-i", path,
             "-map", "0:v", "-map", "0:a",
             "-c:v", "libx264", "-preset", "veryfast",
-            "-tune", "zerolatency",
-            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+            "-tune", "zerolatency"]
+    if horizontal:
+        # El video es vertical (720x1280); la emisión horizontal de
+        # YouTube necesita 1280x720 con barras laterales.
+        cmd += ["-vf", "scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2"]
+    cmd += ["-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
             "-g", "60",
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
     if out.startswith("rtmp://"):
@@ -68,28 +77,57 @@ def ffmpeg_cmd(path, out, loop=False):
     return cmd
 
 
-def play(path, out, loop=False):
-    """Corre un ffmpeg directo archivo -> RTMP (o archivo). Devuelve
-    el proceso (para el loop, que corre en fondo) o None si terminó."""
-    cmd = ffmpeg_cmd(path, out, loop)
+def play(path, out, out2=None, loop=False):
+    """Emite un clip. Devuelve la lista de procesos ffmpeg (1 o 2).
+    out  = vertical (720x1280). out2 = horizontal (1280x720) si se da."""
+    procs = []
     log(f"EMITIENDO: {os.path.basename(path)}"
-        + (" (loop)" if loop else ""))
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+        + (" (loop)" if loop else "")
+        + (" [vertical+horizontal]" if out2 else " [vertical]"))
+    p = subprocess.Popen(ffmpeg_cmd(path, out, loop, horizontal=False),
+                         stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
-    CUR["proc"] = p
-    return p
+    procs.append(p)
+    if out2:
+        p2 = subprocess.Popen(ffmpeg_cmd(path, out2, loop, horizontal=True),
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        procs.append(p2)
+    CUR["procs"] = procs
+    return procs
 
 
-def wait_proc(p, poll_s=0.5):
-    while not stop and p.poll() is None:
+def wait_procs(procs, poll_s=0.5):
+    """Espera a que terminen todos los procesos (o a stop)."""
+    while not stop:
+        if all(p.poll() is not None for p in procs):
+            break
         time.sleep(poll_s)
-    return p.poll()
+    return [p.poll() for p in procs]
+
+
+def stop_procs(procs):
+    for p in procs:
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for p in procs:
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
 
 
 def main():
     global stop, COLA, LOOP
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rtmp", default="", help="URL RTMP completa")
+    ap.add_argument("--rtmp", default="", help="URL RTMP vertical")
+    ap.add_argument("--rtmp2", default="", help="URL RTMP horizontal")
     ap.add_argument("--salida", default="", help="archivo local (prueba)")
     ap.add_argument("--apertura", default=APERTURA)
     ap.add_argument("--cola", default=COLA)
@@ -97,6 +135,7 @@ def main():
     ap.add_argument("--max-segundos", type=int, default=0)
     a = ap.parse_args()
     out = a.rtmp or a.salida
+    out2 = a.rtmp2 if a.rtmp else None
     if not out:
         print("ERROR: falta --rtmp o --salida", file=sys.stderr)
         sys.exit(2)
@@ -107,7 +146,9 @@ def main():
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
     t0 = time.monotonic()
-    log("SHOW EN VIVO (directo) — destino: "
+    log("SHOW EN VIVO (directo"
+        + (" dual" if out2 else "")
+        + ") — destino: "
         + ("RTMP (URL no se registra en el log)" if a.rtmp else "archivo"))
 
     # FASE 1 — APERTURA: clips en orden, sin interrupción.
@@ -115,19 +156,16 @@ def main():
     for clip in apert:
         if stop:
             break
-        p = play(clip, out)
-        rc = wait_proc(p)
+        procs = play(clip, out, out2)
+        wait_procs(procs)
         if stop:
             break
-        if rc not in (0, None):
-            log(f"AVISO: {os.path.basename(clip)} terminó con rc={rc}")
         log(f"APERTURA TERMINADA: {os.path.basename(clip)}")
         if a.max_segundos and time.monotonic() - t0 >= a.max_segundos:
             log("Prueba completada.")
             return 0
 
     if a.salida:
-        # Prueba local: con la apertura basta.
         log("Prueba completada.")
         return 0
 
@@ -136,10 +174,10 @@ def main():
     while not stop:
         if a.max_segundos and time.monotonic() - t0 >= a.max_segundos:
             break
-        lp = play(LOOP, out, loop=True)
+        lps = play(LOOP, out, out2, loop=True)
         # Vigilar cola/ mientras el loop corre.
         seg = None
-        while not stop and lp.poll() is None:
+        while not stop and all(p.poll() is None for p in lps):
             if a.max_segundos and time.monotonic() - t0 >= a.max_segundos:
                 break
             cands = sorted(glob.glob(os.path.join(COLA, "*.mp4")))
@@ -147,22 +185,15 @@ def main():
                 seg = cands[0]
                 break
             time.sleep(1.0)
-        try:
-            lp.terminate()
-            lp.wait(timeout=5)
-        except Exception:
-            try:
-                lp.kill()
-            except Exception:
-                pass
+        stop_procs(lps)
         if stop:
             break
         if a.max_segundos and time.monotonic() - t0 >= a.max_segundos:
             break
         if seg:
             log(f"SEGMENTO: {os.path.basename(seg)}")
-            p = play(seg, out)
-            wait_proc(p)
+            procs = play(seg, out, out2)
+            wait_procs(procs)
             if stop:
                 break
             try:

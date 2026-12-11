@@ -27,7 +27,8 @@ Endpoints:
                            nº de segmentos recibidos)
     POST /show/start      (header X-Relay-Token, body JSON
                            {"stream_key": "...", "rtmp_url": "...",
-                            "apertura": "apertura-nico", "cola": "cola"}:
+                            "apertura": "apertura-nico", "cola": "cola",
+                            "loop": "loop-espera.mp4"}:
                            arranca show.py EN el Codespace, que emite
                            RTMP directo a YouTube)
     POST /show/stop       (header X-Relay-Token: para el show)
@@ -113,17 +114,26 @@ def show_log_tail(n=15):
 
 
 def start_show(rtmp_url, stream_key, apertura="apertura-nico",
-               cola="cola"):
+               cola="cola", loop="loop-espera.mp4", stream_key_h=None):
     """Arranca show.py en el Codespace: emite RTMP directo a YouTube.
-    La clave va solo en el argv (show.py no la registra en su log)."""
+    La clave va solo en el argv (show.py no la registra en su log).
+    El show es reutilizable: cambia apertura/cola/loop por show
+    (Nico vs Emprender) y rtmp_url/key por destino (YouTube vs TikTok
+    cuando cumpla requisitos). stream_key_h (opcional) es la clave
+    HORIZONTAL (Default): YouTube exige datos en la emisión horizontal
+    para habilitar "Emitir"; la vertical sola no basta."""
     if SHOW["proc"] is not None and SHOW["proc"].poll() is None:
         return False
     url = rtmp_url.rstrip("/") + "/" + stream_key
     ap = apertura if os.path.isabs(apertura) else os.path.join(SHOW_DIR, apertura)
     co = cola if os.path.isabs(cola) else os.path.join(SHOW_DIR, cola)
+    lo = loop if os.path.isabs(loop) else os.path.join(SHOW_DIR, loop)
     logf = open(os.path.join(SHOW_DIR, "show.log"), "ab")
     cmd = ["python3", os.path.join(SHOW_DIR, "show.py"),
-           "--rtmp", url, "--apertura", ap, "--cola", co]
+           "--rtmp", url, "--apertura", ap, "--cola", co, "--loop", lo]
+    if stream_key_h:
+        url2 = rtmp_url.rstrip("/") + "/" + stream_key_h
+        cmd += ["--rtmp2", url2]
     SHOW["proc"] = subprocess.Popen(cmd, stdout=logf, stderr=logf,
                                     cwd=SHOW_DIR)
     return True
@@ -250,7 +260,9 @@ class Relay(BaseHTTPRequestHandler):
         if p == "/show/start":
             ap = (body.get("apertura") or "apertura-nico").strip()
             co = (body.get("cola") or "cola").strip()
-            ok = start_show(rtmp_url, key, ap, co)
+            lo = (body.get("loop") or "loop-espera.mp4").strip()
+            key_h = (body.get("stream_key_h") or "").strip() or None
+            ok = start_show(rtmp_url, key, ap, co, lo, key_h)
             self._json(200, {"started": ok, "show": show_status(),
                              "log": show_log_tail(5)})
             return
