@@ -3,7 +3,8 @@
 Emprender en vivo — host de IA en tiempo real para YouTube Live.
 
 Un solo programa en una sola máquina que:
-  1. Lee el chat en vivo de YouTube (pytchat, sin API key).
+  1. Lee el chat en vivo de YouTube (chat_directo.py, sin API key; pytchat se
+     rompió el 2026-12-11 porque YouTube redirige su agente antiguo).
   2. Genera una respuesta corta con Gemini (Google AI Studio, plan gratis).
   3. La dice con Edge TTS, voz es-MX-JorgeNeural (gratis, sin key).
   4. La transmite a YouTube por RTMP con FFmpeg (imagen fija + audio en vivo),
@@ -38,7 +39,8 @@ import time
 import urllib.request
 
 import edge_tts
-import pytchat
+
+from chat_directo import ChatDirecto
 
 SAMPLE_RATE = 44100
 CHUNK = 8192  # bytes por escritura (~93 ms de audio mono 16-bit a 44.1k)
@@ -179,11 +181,14 @@ class EmprenderLive:
             raise SystemExit("Falta YT_KEY_V (clave vertical de YouTube).")
 
         audio_in = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0"]
+        # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
+        # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
+        # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
         if self.args.solo_vertical or self.args.sin_stream:
-            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "30", "-i", fondo]
+            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
                    + audio_in
-                   + ["-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                   + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
             if self.args.sin_stream:
                 cmd += ["-f", "null", "-"]
@@ -194,17 +199,17 @@ class EmprenderLive:
                 raise SystemExit("Falta YT_KEY_H (clave horizontal de YouTube).")
             fc = ("[0:v]split=2[v1][v2];"
                   "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
-            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "30", "-i", fondo]
+            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
                    + audio_in
                    + ["-filter_complex", fc,
                       "-map", "[v1]", "-map", "1:a",
-                      "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                      "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
                       "-map", "[v2out]", "-map", "1:a",
-                      "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                      "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kh}"])
         print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
@@ -285,20 +290,17 @@ class EmprenderLive:
         self.arrancar_ffmpeg()
         threading.Thread(target=self.escritor_audio, daemon=True).start()
 
-        self.chat = pytchat.create(video_id=self.args.video)
+        self.chat = ChatDirecto(self.args.video)
         print(f"Leyendo chat del video {self.args.video}...", flush=True)
         # Saludo inicial
         self.espontanea()
 
         while not self.stop.is_set():
-            if not self.chat.is_alive():
+            if not self.chat.vivo:
                 print("El chat ya no está vivo (en vivo terminado).", flush=True)
                 break
-            for c in self.chat.get().sync_items():
+            for nombre, texto in self.chat.obtener():
                 self.ultimo_comentario = time.time()
-                autor = getattr(c, "author", None)
-                nombre = getattr(autor, "name", "") if autor else ""
-                texto = getattr(c, "message", "") or ""
                 print(f"Chat: {nombre}: {texto}", flush=True)
                 if self.debe_contestar(nombre, texto):
                     self.contestar(nombre, texto)
