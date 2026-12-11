@@ -195,15 +195,23 @@ class NicoLive:
         # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
         # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
         # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
-        # Bitrate limitado a 600k por salida: Studio seguía marcando "Mala"
+        # Bitrate limitado a 1000k por salida: Studio seguía marcando "Mala"
         # y con fotogramas descartados aun con CPU bajo, por ancho de banda
         # de subida limitado; la imagen fija no necesita más.
+        # Zoom lento (zoompan): la imagen ESTÁTICA era el problema — YouTube
+        # recibía muy pocos datos y marcaba "Mala" aunque el CPU y la subida
+        # estuvieran bien (2026-12-11). El zoom oscila suave (1.0–1.08, periodo
+        # 30 s) para que siempre haya movimiento y datos constantes.
+        ZOOM = ("zoompan=z='1+0.08*sin(2*PI*on/450)':d=1:"
+                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=15")
         if self.args.solo_vertical or self.args.sin_stream:
             cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
                    + audio_in
-                   + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                   + ["-filter_complex", f"[0:v]{ZOOM}[v]",
+                      "-map", "[v]", "-map", "1:a",
+                      "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
             if self.args.sin_stream:
                 cmd += ["-f", "null", "-"]
@@ -212,7 +220,8 @@ class NicoLive:
         else:
             if not kh:
                 raise SystemExit("Falta YT_KEY_H (clave horizontal de YouTube).")
-            fc = ("[0:v]split=2[v1][v2];"
+            fc = (f"[0:v]{ZOOM}[vz];"
+                  "[vz]split=2[v1][v2];"
                   "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
             cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
                    + audio_in
@@ -220,13 +229,13 @@ class NicoLive:
                       "-map", "[v1]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
                       "-map", "[v2out]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
+                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kh}"])
         print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
