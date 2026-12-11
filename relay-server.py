@@ -25,9 +25,18 @@ Endpoints:
     POST /live/stop       (header X-Relay-Token: para el reenvío)
     GET /live/status      (header X-Relay-Token: estado del reenvío y
                            nº de segmentos recibidos)
+    POST /show/start      (header X-Relay-Token, body JSON
+                           {"stream_key": "...", "rtmp_url": "...",
+                            "apertura": "apertura-nico", "cola": "cola"}:
+                           arranca show.py EN el Codespace, que emite
+                           RTMP directo a YouTube)
+    POST /show/stop       (header X-Relay-Token: para el show)
+    GET /show/status      (header X-Relay-Token: estado del show y
+                           últimas líneas de su log)
 
 La clave de YouTube NUNCA se escribe en un archivo: llega por el
-POST /live/start (HTTPS) y solo vive en el argv del ffmpeg del relay.
+POST /live/start o /show/start (HTTPS) y solo vive en el argv del
+proceso que emite.
 """
 import argparse
 import json
@@ -41,6 +50,11 @@ from urllib.parse import unquote, urlparse
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 PORT = 8000
 FORWARD = {"proc": None, "key": "", "rtmp_url": ""}
+# Show completo corriendo EN el Codespace (opción 1): show.py emite
+# RTMP directo a YouTube (aquí la salida es directa, sin proxy).
+# La clave llega por POST /show/start y solo vive en el argv del show.
+SHOW = {"proc": None}
+SHOW_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def forward_status():
@@ -79,6 +93,55 @@ def stop_forward():
         except Exception:
             pass
     FORWARD["proc"] = None
+    return True
+
+
+def show_status():
+    p = SHOW["proc"]
+    if p is None:
+        return "stopped"
+    return "running" if p.poll() is None else "exited"
+
+
+def show_log_tail(n=15):
+    try:
+        with open(os.path.join(SHOW_DIR, "show.log")) as f:
+            lines = f.read().splitlines()
+        return lines[-n:]
+    except Exception:
+        return []
+
+
+def start_show(rtmp_url, stream_key, apertura="apertura-nico",
+               cola="cola"):
+    """Arranca show.py en el Codespace: emite RTMP directo a YouTube.
+    La clave va solo en el argv (show.py no la registra en su log)."""
+    if SHOW["proc"] is not None and SHOW["proc"].poll() is None:
+        return False
+    url = rtmp_url.rstrip("/") + "/" + stream_key
+    ap = apertura if os.path.isabs(apertura) else os.path.join(SHOW_DIR, apertura)
+    co = cola if os.path.isabs(cola) else os.path.join(SHOW_DIR, cola)
+    logf = open(os.path.join(SHOW_DIR, "show.log"), "ab")
+    cmd = ["python3", os.path.join(SHOW_DIR, "show.py"),
+           "--rtmp", url, "--apertura", ap, "--cola", co]
+    SHOW["proc"] = subprocess.Popen(cmd, stdout=logf, stderr=logf,
+                                    cwd=SHOW_DIR)
+    return True
+
+
+def stop_show():
+    p = SHOW["proc"]
+    if p is None:
+        return False
+    try:
+        p.terminate()
+        p.wait(timeout=10)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    SHOW["proc"] = None
     return True
 
 
@@ -156,7 +219,8 @@ class Relay(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = unquote(urlparse(self.path).path)
-        if p not in ("/live/start", "/live/stop"):
+        if p not in ("/live/start", "/live/stop",
+                     "/show/start", "/show/stop"):
             self.send_response(404)
             self.end_headers()
             return
@@ -168,6 +232,10 @@ class Relay(BaseHTTPRequestHandler):
             self._json(200, {"stopped": stop_forward(),
                              "forward": forward_status()})
             return
+        if p == "/show/stop":
+            self._json(200, {"stopped": stop_show(),
+                             "show": show_status()})
+            return
         try:
             body = json.loads(self._read_body() or b"{}")
         except Exception:
@@ -178,6 +246,13 @@ class Relay(BaseHTTPRequestHandler):
                     "rtmp://a.rtmp.youtube.com/live2").strip()
         if not key:
             self._json(400, {"error": "falta stream_key"})
+            return
+        if p == "/show/start":
+            ap = (body.get("apertura") or "apertura-nico").strip()
+            co = (body.get("cola") or "cola").strip()
+            ok = start_show(rtmp_url, key, ap, co)
+            self._json(200, {"started": ok, "show": show_status(),
+                             "log": show_log_tail(5)})
             return
         ok = start_forward(rtmp_url, key)
         self._json(200, {"started": ok, "forward": forward_status()})
@@ -194,6 +269,14 @@ class Relay(BaseHTTPRequestHandler):
                 else 0
             self._json(200, {"forward": forward_status(),
                              "segments": n})
+            return
+        if p == "/show/status":
+            if not self._check_token():
+                self.send_response(403)
+                self.end_headers()
+                return
+            self._json(200, {"show": show_status(),
+                             "log": show_log_tail(15)})
             return
         path = self._path()
         if path is None or not os.path.isfile(path):
