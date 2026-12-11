@@ -405,16 +405,28 @@ class NicoLive:
         self.arrancar_ffmpeg()
         threading.Thread(target=self.escritor_audio, daemon=True).start()
 
-        self.chat = ChatDirecto(self.args.video)
-        print(f"Leyendo chat del video {self.args.video}...", flush=True)
+        self.chat = None
+        self.ultimo_intento_chat = 0
+        try:
+            self.chat = ChatDirecto(self.args.video)
+            print(f"Leyendo chat del video {self.args.video}...", flush=True)
+        except Exception as e:
+            print(f"Chat no disponible al arrancar ({e}); se reintentara en el bucle.", flush=True)
         # Saludo inicial
         self.espontanea()
 
         while not self.stop.is_set():
-            if not self.chat.vivo:
+            if self.chat is None and time.time() - self.ultimo_intento_chat >= 30:
+                self.ultimo_intento_chat = time.time()
+                try:
+                    self.chat = ChatDirecto(self.args.video)
+                    print(f"Chat conectado (video {self.args.video}).", flush=True)
+                except Exception as e:
+                    print(f"Chat aun no disponible ({e}); reintento en 30 s.", flush=True)
+            if self.chat is not None and not self.chat.vivo:
                 print("El chat ya no está vivo (en vivo terminado).", flush=True)
                 break
-            for nombre, texto in self.chat.obtener():
+            for nombre, texto in (self.chat.obtener() if self.chat is not None else []):
                 self.ultimo_comentario = time.time()
                 print(f"Chat: {nombre}: {texto}", flush=True)
                 if self.debe_contestar(nombre, texto):
