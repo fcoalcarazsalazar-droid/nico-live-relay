@@ -7,8 +7,10 @@ Un solo programa en una sola máquina que:
      rompió el 2026-12-11 porque YouTube redirige su agente antiguo).
   2. Genera una respuesta corta con Gemini (Google AI Studio, plan gratis).
   3. La dice con Edge TTS, voz es-MX-JorgeNeural (gratis, sin key).
-  4. La transmite a YouTube por RTMP con FFmpeg (imagen fija + audio en vivo),
-     en vertical y horizontal a la vez.
+  4. La transmite a YouTube por RTMP con FFmpeg (avatar animado + audio en
+     vivo), en vertical y horizontal a la vez. El avatar (avatar_nico.py)
+     mueve la boca al ritmo de la voz; si el avatar falla, vuelve a la
+     imagen fija con zoom.
 
 No renderiza archivos de video ni mueve nada entre máquinas: el audio se
 inyecta en vivo al FFmpeg que ya está transmitiendo.
@@ -18,6 +20,7 @@ Uso:
 
   --video      ID del video/en vivo de YouTube (el chat que se lee).
   --fondo      Imagen fija de fondo (720x1280). Default: fondo-respuesta-nico.png
+  --avatar     Usa el avatar animado (default: sí). --sin-avatar usa imagen fija.
   --rtmp       URL base RTMP de YouTube. Default: rtmp://a.rtmp.youtube.com/live2
   --solo-vertical  Emite solo el feed vertical (para pruebas).
   --sin-stream     No emite a YouTube; solo genera audio local (prueba de pipeline).
@@ -140,6 +143,8 @@ class NicoLive:
         self.stop = threading.Event()
         self.ultimo_comentario = time.time()
         self.ffmpeg = None
+        self.avatar = None
+        self.avatar_audio_w = None
         self.chat = None
 
     # ---------- LLM (Gemini gratis) ----------
@@ -189,6 +194,39 @@ class NicoLive:
         for i in range(0, len(pcm), CHUNK):
             self.audio_q.put(pcm[i:i + CHUNK])
 
+    # ---------- Avatar (boca animada) ----------
+    def arrancar_avatar(self):
+        """Lanza avatar_nico.py --vivo como proceso hijo. El avatar lee PCM
+        por stdin y escribe video crudo (bgr24 720x1280 15fps) por stdout.
+        Devuelve (args_video, pass_fds) para FFmpeg. Si falla, devuelve None
+        y se usa la imagen fija."""
+        ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "avatar_nico.py")
+        if not os.path.exists(ruta):
+            print("Avatar no encontrado, uso imagen fija.", flush=True)
+            return None
+        try:
+            audio_r, audio_w = os.pipe()
+            video_r, video_w = os.pipe()
+            proc = subprocess.Popen(
+                [sys.executable, ruta, "--vivo",
+                 "--muestra", self.args.avatar_muestra,
+                 "--fondo", self.args.fondo],
+                stdin=audio_r, stdout=video_w,
+                stderr=subprocess.DEVNULL)
+            os.close(audio_r)
+            os.close(video_w)
+            self.avatar = proc
+            self.avatar_audio_w = audio_w
+            self.avatar_video_r = video_r
+            print(f"Avatar arrancado (PID {proc.pid}).", flush=True)
+            return (["-f", "rawvideo", "-pix_fmt", "bgr24",
+                     "-s", "720x1280", "-r", "15", "-i", f"pipe:{video_r}"],
+                    (video_r,))
+        except Exception as e:
+            print(f"Avatar falló al arrancar ({e}); uso imagen fija.", flush=True)
+            return None
+
     # ---------- FFmpeg (stream) ----------
     def arrancar_ffmpeg(self):
         fondo = self.args.fondo
@@ -199,9 +237,19 @@ class NicoLive:
         if not self.args.sin_stream and not kv:
             raise SystemExit("Falta YT_KEY_V (clave vertical de YouTube).")
 
-        # Entradas: 0=fondo (video), 1=música de fondo (loop), 2=voz (PCM por pipe)
+        # Video: avatar animado (default) o imagen fija con zoom.
+        pass_fds = ()
+        usa_avatar = False
+        if not self.args.sin_avatar:
+            av = self.arrancar_avatar()
+            if av:
+                video_in, pass_fds = av
+                usa_avatar = True
+        if not usa_avatar:
+            video_in = ["-re", "-loop", "1", "-framerate", "15", "-i", fondo]
+        # Entradas: 0=video, 1=música de fondo (loop), 2 o 1=voz (PCM por pipe)
         # La música va bajita (el archivo ya está al 15%) para no tapar la voz.
-        entradas = ["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
+        entradas = ["ffmpeg"] + video_in
         if musica and os.path.exists(musica):
             entradas += ["-stream_loop", "-1", "-i", musica]
             tiene_musica = True
@@ -210,29 +258,30 @@ class NicoLive:
         audio_in = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0"]
         idx_voz = 2 if tiene_musica else 1
         # Mezcla: voz + música (si hay). El audio final es [aout].
+        # En dual hay que duplicarla con asplit: mapear [aout] dos veces falla.
         if tiene_musica:
-            mezcla = f"[1:a]volume=0.8[mus];[{idx_voz}:a][mus]amix=inputs=2:normalize=0[aout]"
+            mezcla = (f"[1:a]volume=0.8[mus];[{idx_voz}:a][mus]amix=inputs=2:normalize=0[aout];"
+                      "[aout]asplit=2[aout1][aout2]")
         else:
             mezcla = ""
-        # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
-        # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
-        # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
-        # Bitrate limitado a 1000k por salida: Studio seguía marcando "Mala"
-        # y con fotogramas descartados aun con CPU bajo, por ancho de banda
-        # de subida limitado; la imagen fija no necesita más.
-        # Zoom lento (zoompan): la imagen ESTÁTICA era el problema — YouTube
-        # recibía muy pocos datos y marcaba "Mala" aunque el CPU y la subida
-        # estuvieran bien (2026-12-11). El zoom oscila suave (1.0–1.08, periodo
-        # 30 s) para que siempre haya movimiento y datos constantes.
-        ZOOM = ("zoompan=z='1+0.08*sin(2*PI*on/450)':d=1:"
-                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=15")
+        # 15 fps + ultrafast: el Codespace de 2 núcleos no da abasto con dos
+        # salidas a 30 fps (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU).
+        # Bitrate limitado a 1000k por salida.
+        # Zoom lento (zoompan) solo con imagen fija: el avatar ya tiene
+        # movimiento (boca + respiración + cabeceo) y manda más datos de video,
+        # lo que ayuda al error de búfer "Mala" de YouTube.
+        if usa_avatar:
+            VIDEO_FILTRO = "[0:v]"
+        else:
+            VIDEO_FILTRO = ("[0:v]zoompan=z='1+0.08*sin(2*PI*on/450)':d=1:"
+                            "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=15")
         if self.args.solo_vertical or self.args.sin_stream:
-            fc = f"[0:v]{ZOOM}[v]"
+            fc = f"{VIDEO_FILTRO}[v]"
             if tiene_musica:
                 fc += f";{mezcla}"
             cmd = (entradas + audio_in
                    + ["-filter_complex", fc,
-                      "-map", "[v]", "-map", "[aout]" if tiene_musica else f"{idx_voz}:a",
+                      "-map", "[v]", "-map", "[aout1]" if tiene_musica else f"{idx_voz}:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
@@ -244,21 +293,22 @@ class NicoLive:
         else:
             if not kh:
                 raise SystemExit("Falta YT_KEY_H (clave horizontal de YouTube).")
-            fc = (f"[0:v]{ZOOM}[vz];"
+            fc = (f"{VIDEO_FILTRO}[vz];"
                   "[vz]split=2[v1][v2];"
                   "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
             if tiene_musica:
-                fc += f";{mezcla};[aout]asplit=2[aout1][aout2]"
-            amap_v, amap_h = ("[aout1]", "[aout2]") if tiene_musica else (f"{idx_voz}:a", f"{idx_voz}:a")
+                fc += f";{mezcla}"
+            amap1 = "[aout1]" if tiene_musica else f"{idx_voz}:a"
+            amap2 = "[aout2]" if tiene_musica else f"{idx_voz}:a"
             cmd = (entradas + audio_in
                    + ["-filter_complex", fc,
-                      "-map", "[v1]", "-map", amap_v,
+                      "-map", "[v1]", "-map", amap1,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
-                      "-map", "[v2out]", "-map", amap_h,
+                      "-map", "[v2out]", "-map", amap2,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
@@ -267,7 +317,8 @@ class NicoLive:
         print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
         self.ffmpeg = subprocess.Popen(
             cmd, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            pass_fds=pass_fds)
         threading.Thread(target=self._vigilar_ffmpeg, daemon=True).start()
 
     def _vigilar_ffmpeg(self):
@@ -276,7 +327,8 @@ class NicoLive:
         self.stop.set()
 
     def escritor_audio(self):
-        """Escribe audio a FFmpeg a ritmo real: silencio si no hay nada que decir."""
+        """Escribe audio a FFmpeg a ritmo real: silencio si no hay nada que decir.
+        El mismo PCM va también al avatar, para que mueva la boca al hablar."""
         dur_chunk = CHUNK / (SAMPLE_RATE * 2)
         while not self.stop.is_set():
             try:
@@ -291,6 +343,12 @@ class NicoLive:
                 print("Tubería de audio rota; FFmpeg ya no recibe.", flush=True)
                 self.stop.set()
                 return
+            if self.avatar_audio_w is not None:
+                try:
+                    os.write(self.avatar_audio_w, pcm)
+                except OSError:
+                    # El avatar murió; el live sigue con la cara en el último cuadro.
+                    self.avatar_audio_w = None
             dt = time.time() - t0
             if dt < dur_chunk:
                 time.sleep(dur_chunk - dt)
@@ -384,6 +442,10 @@ def main():
                     help="Música de fondo en loop (vacío para no usar)")
     ap.add_argument("--chime", default="chime-comentario.mp3",
                     help="Timbre corto al llegar un comentario")
+    ap.add_argument("--sin-avatar", action="store_true",
+                    help="No usa el avatar animado; usa la imagen fija con zoom")
+    ap.add_argument("--avatar-muestra", default="../../videos-nico/episodio-46/imagen-muestra.jpg",
+                    help="Foto de Nico para recortar la cara del avatar")
     ap.add_argument("--rtmp", default="rtmp://a.rtmp.youtube.com/live2")
     ap.add_argument("--solo-vertical", action="store_true",
                     help="Emite solo el feed vertical")
