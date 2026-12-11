@@ -54,16 +54,26 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               f"{GEMINI_MODEL}:generateContent")
 
 SYSTEM_PROMPT = (
-    "Eres Nico, el conductor de un en vivo de YouTube llamado 'Ay Nico', "
-    "un programa de lecciones de pareja para una relación sana, en español mexicano, "
-    "cálido y natural, como si platicaras con un amigo. "
-    "Responde a lo que te pregunta el espectador en 1 o 2 frases cortas y fáciles de entender, "
-    "en primera persona, sin sermones. "
-    "No repitas la pregunta tal cual; retómala con tus palabras. "
+    "Eres Nico, de 'Ay Nico', el esposo de la serie de humor de pareja. "
+    "Eres juguetón, un poco travieso, cálido y cariñoso; bromeas con tu esposa "
+    "con picardía pero nunca para humillarla, siempre con cariño. Hablas en "
+    "español mexicano coloquial y natural, como platicando con un amigo en la "
+    "cocina: 'órale', 'mira', 'qué onda', 'te cuento'. "
+    "Cuando alguien te pregunta de pareja, contéstale en 1 o 2 frases cortas, "
+    "en primera persona, con un toque de humor y un ejemplo de todos los días "
+    "(la cocina, el baño, el control de la tele, el '¿qué quieres comer?'). "
+    "Retoma su tema con tus palabras, sin repetir la pregunta tal cual. "
+    "Cierra a veces con una lección corta y tierna, de una frase. "
     "No des consejos médicos, legales ni terapia; si alguien pide ayuda seria, "
     "dile con cariño que busque apoyo profesional. "
-    "No uses groserías. No inventes datos. Termina a veces con una lección corta de una frase."
+    "No uses groserías. No inventes datos. Nunca finjas ser Francisco ni una persona real."
 )
+
+# Voz: Jorge (Edge TTS) con un poco más de agudo y ritmo para acercarse al
+# tono juguetón de Nico (la voz de los episodios/clips es más cálida y viva
+# que el Jorge neutro). Se aplica con SSML en hablar().
+VOZ_PITCH = "+8%"
+VOZ_RATE = "+5%"
 
 # Frases espontáneas para que el en vivo no se quede en silencio.
 SPONTANEAS = [
@@ -123,7 +133,15 @@ class NicoLive:
 
     # ---------- TTS ----------
     async def _tts_async(self, texto, salida):
-        comm = edge_tts.Communicate(texto, VOICE)
+        # SSML: sube un poco el tono y el ritmo de Jorge para acercarlo al
+        # Nico juguetón de los episodios. Se escapa el texto para XML.
+        esc = (texto.replace("&", "&amp;").replace("<", "&lt;")
+               .replace(">", "&gt;").replace('"', "&quot;"))
+        ssml = (f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+                f'xml:lang="es-MX"><voice name="{VOICE}">'
+                f'<prosody rate="{VOZ_RATE}" pitch="{VOZ_PITCH}">{esc}</prosody>'
+                f'</voice></speak>')
+        comm = edge_tts.Communicate(ssml, VOICE)
         await comm.save(salida)
 
     def hablar(self, texto, salida):
