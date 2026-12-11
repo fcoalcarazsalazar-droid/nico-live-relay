@@ -199,23 +199,50 @@ class EmprenderLive:
     # ---------- FFmpeg (stream) ----------
     def arrancar_ffmpeg(self):
         fondo = self.args.fondo
+        musica = self.args.musica
         rtmp = self.args.rtmp
         kv = os.environ.get("YT_KEY_V", "")
         kh = os.environ.get("YT_KEY_H", "")
         if not self.args.sin_stream and not kv:
             raise SystemExit("Falta YT_KEY_V (clave vertical de YouTube).")
 
+        # Entradas: 0=fondo (video), 1=música de fondo (loop), 2=voz (PCM por pipe)
+        # La música va bajita (el archivo ya está al 15%) para no tapar la voz.
+        entradas = ["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
+        if musica and os.path.exists(musica):
+            entradas += ["-stream_loop", "-1", "-i", musica]
+            tiene_musica = True
+        else:
+            tiene_musica = False
         audio_in = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0"]
+        idx_voz = 2 if tiene_musica else 1
+        # Mezcla: voz + música (si hay). El audio final es [aout].
+        # En dual hay que duplicarla con asplit: mapear [aout] dos veces falla.
+        if tiene_musica:
+            mezcla = (f"[1:a]volume=0.8[mus];[{idx_voz}:a][mus]amix=inputs=2:normalize=0[aout];"
+                      "[aout]asplit=2[aout1][aout2]")
+        else:
+            mezcla = ""
         # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
         # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
         # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
         # Bitrate limitado a 1000k por salida: Studio seguía marcando "Mala"
         # y con fotogramas descartados aun con CPU bajo, por ancho de banda
         # de subida limitado; la imagen fija no necesita más.
+        # Zoom lento (zoompan): la imagen ESTÁTICA era el problema — YouTube
+        # recibía muy pocos datos y marcaba "Mala" aunque el CPU y la subida
+        # estuvieran bien (2026-12-11). El zoom oscila suave (1.0–1.08, periodo
+        # 30 s) para que siempre haya movimiento y datos constantes.
+        ZOOM = ("zoompan=z='1+0.08*sin(2*PI*on/450)':d=1:"
+                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=15")
         if self.args.solo_vertical or self.args.sin_stream:
-            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
-                   + audio_in
-                   + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+            fc = f"[0:v]{ZOOM}[v]"
+            if tiene_musica:
+                fc += f";{mezcla}"
+            cmd = (entradas + audio_in
+                   + ["-filter_complex", fc,
+                      "-map", "[v]", "-map", "[aout1]" if tiene_musica else f"{idx_voz}:a",
+                      "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
@@ -226,18 +253,22 @@ class EmprenderLive:
         else:
             if not kh:
                 raise SystemExit("Falta YT_KEY_H (clave horizontal de YouTube).")
-            fc = ("[0:v]split=2[v1][v2];"
+            fc = (f"[0:v]{ZOOM}[vz];"
+                  "[vz]split=2[v1][v2];"
                   "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
-            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "15", "-i", fondo]
-                   + audio_in
+            if tiene_musica:
+                fc += f";{mezcla}"
+            amap1 = "[aout1]" if tiene_musica else f"{idx_voz}:a"
+            amap2 = "[aout2]" if tiene_musica else f"{idx_voz}:a"
+            cmd = (entradas + audio_in
                    + ["-filter_complex", fc,
-                      "-map", "[v1]", "-map", "1:a",
+                      "-map", "[v1]", "-map", amap1,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
-                      "-map", "[v2out]", "-map", "1:a",
+                      "-map", "[v2out]", "-map", amap2,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
@@ -291,6 +322,13 @@ class EmprenderLive:
             return
         print(f"[{time.time()-t0:.1f}s] {autor}: {texto} -> Emprender: {respuesta}", flush=True)
         respuesta = limpiar_texto(respuesta)
+        # Timbre corto cuando llega un comentario, antes de contestar.
+        chime = self.args.chime
+        if chime and os.path.exists(chime):
+            try:
+                self.encolar_audio(self.mp3_a_pcm(chime))
+            except Exception as e:
+                print(f"Chime falló: {e}", flush=True)
         mp3 = "/tmp/emprender-respuesta.mp3"
         try:
             self.hablar(respuesta, mp3)
@@ -352,6 +390,10 @@ def main():
     ap.add_argument("--video", required=True, help="ID del video/en vivo de YouTube")
     ap.add_argument("--fondo", default="fondo-emprender.png",
                     help="Imagen fija de fondo (720x1280)")
+    ap.add_argument("--musica", default="musica-fondo.mp3",
+                    help="Música de fondo en loop (vacío para no usar)")
+    ap.add_argument("--chime", default="chime-comentario.mp3",
+                    help="Timbre corto al llegar un comentario")
     ap.add_argument("--rtmp", default="rtmp://a.rtmp.youtube.com/live2")
     ap.add_argument("--solo-vertical", action="store_true",
                     help="Emite solo el feed vertical")
