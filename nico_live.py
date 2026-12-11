@@ -195,7 +195,7 @@ class NicoLive:
         # 15 fps + ultrafast: la imagen es fija, no necesita 30 fps, y el
         # Codespace de 2 núcleos no da abasto con dos salidas a 30 fps
         # (2026-12-11: un solo FFmpeg dual llegó a 128% de CPU y congeló el live).
-        # Bitrate limitado a 1000k por salida: Studio seguía marcando "Mala"
+        # Bitrate limitado a 600k por salida: Studio seguía marcando "Mala"
         # y con fotogramas descartados aun con CPU bajo, por ancho de banda
         # de subida limitado; la imagen fija no necesita más.
         if self.args.solo_vertical or self.args.sin_stream:
@@ -203,7 +203,7 @@ class NicoLive:
                    + audio_in
                    + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
+                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
             if self.args.sin_stream:
                 cmd += ["-f", "null", "-"]
@@ -220,13 +220,13 @@ class NicoLive:
                       "-map", "[v1]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
+                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
                       "-map", "[v2out]", "-map", "1:a",
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
-                      "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
+                      "-b:v", "600k", "-maxrate", "700k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kh}"])
         print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
