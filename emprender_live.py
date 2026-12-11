@@ -60,6 +60,9 @@ SYSTEM_PROMPT = (
     "donde le calculas el precio a la gente en vivo. Hablas en español mexicano "
     "claro y tranquilo, como un maestro paciente que explica con números, sin "
     "prisa y sin sermones. "
+    "Habla como una persona real, no como un robot: frases de largo variado, "
+    "alguna pausa natural con comas, y un tono cercano, como si le explicaras "
+    "a un amigo en su cocina, no como si leyeras un manual. "
     "Tu fórmula es: precio = costo ÷ (1 − comisión − ganancia). "
     "Cuando alguien te dice su producto y su costo, hazle la cuenta en voz alta, "
     "paso a paso, en 2 o 3 frases cortas, y dile cuánto le queda por venta. "
@@ -95,22 +98,25 @@ BLOQUEADAS = re.compile(r"(http|www\.|\.com|\.mx|tel:|\+?\d[\d\s\-]{7,})", re.I)
 def nombre_corto(autor):
     """Nombre corto y natural para saludar (sin @ ni handles largos).
     A Francisco siempre se le llama por su nombre, venga del canal que venga
-    (2026-12-11: leía mal su nombre cuando comentaba desde el canal)."""
+    (2026-12-11: leía mal su nombre cuando comentaba desde el canal).
+    Solo se devuelve "Francisco" cuando el nombre es claramente él;
+    antes el matching por subcadena llamaba "Francisco" a casi todos."""
     a = (autor or "").strip().lstrip("@")
     if not a:
         return ""
-    # Normaliza: minúsculas, sin acentos ni espacios, para comparar
+    # Normaliza: minúsculas, sin acentos, para comparar
     import unicodedata
     norm = unicodedata.normalize("NFKD", a.lower())
     norm = "".join(c for c in norm if not unicodedata.combining(c))
-    norm = re.sub(r"[\s_\.\-]+", "", norm)
-    # Francisco, venga de su cuenta personal o del canal
-    if any(x in norm for x in ("francisco", "frank", "pako", "alcaraz",
-                               "frankalcaraz", "emprenderdesdecero",
-                               "detrasdeto2", "aynico")):
+    palabras = re.split(r"[\s_\.\-]+", norm)
+    norm_sin_sep = "".join(palabras)
+    # Francisco: su nombre exacto, o sus cuentas/canal exactos
+    if (palabras and palabras[0] in ("francisco", "frank", "pako")
+            or norm_sin_sep in ("frankalcaraz", "frankalcarazoficial",
+                                "emprenderdesdeceroenmexico", "detrasdeto2",
+                                "aynico")
+            or "alcaraz" in palabras):
         return "Francisco"
-    # Quita sufijos de canal tipo 'enmexico'
-    a = re.sub(r"(enmexico|oficial|mx)$", "", a, flags=re.I)
     # Primera palabra / hasta 12 caracteres
     a = re.split(r"[\s_\.]+", a)[0]
     return a[:12]
