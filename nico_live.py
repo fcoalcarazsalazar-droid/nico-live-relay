@@ -86,10 +86,22 @@ BLOQUEADAS = re.compile(r"(http|www\.|\.com|\.mx|tel:|\+?\d[\d\s\-]{7,})", re.I)
 
 
 def nombre_corto(autor):
-    """Nombre corto y natural para saludar (sin @ ni handles largos)."""
+    """Nombre corto y natural para saludar (sin @ ni handles largos).
+    A Francisco siempre se le llama por su nombre, venga del canal que venga
+    (2026-12-11: leía mal su nombre cuando comentaba desde el canal)."""
     a = (autor or "").strip().lstrip("@")
-    if not a or a.lower() in ("detrasdeto2", "ay nico"):
+    if not a:
         return ""
+    # Normaliza: minúsculas, sin acentos ni espacios, para comparar
+    import unicodedata
+    norm = unicodedata.normalize("NFKD", a.lower())
+    norm = "".join(c for c in norm if not unicodedata.combining(c))
+    norm = re.sub(r"[\s_\.\-]+", "", norm)
+    # Francisco, venga de su cuenta personal o del canal
+    if any(x in norm for x in ("francisco", "frank", "pako", "alcaraz",
+                               "frankalcaraz", "emprenderdesdecero",
+                               "detrasdeto2", "aynico")):
+        return "Francisco"
     # Quita sufijos de canal tipo 'enmexico'
     a = re.sub(r"(enmexico|oficial|mx)$", "", a, flags=re.I)
     # Primera palabra / hasta 12 caracteres
@@ -251,8 +263,6 @@ class NicoLive:
     # ---------- Chat ----------
     def debe_contestar(self, autor, texto):
         if not texto or len(texto) > 200:
-            return False
-        if autor and autor.lower().lstrip("@") in ("detrasdeto2", "ay nico"):
             return False
         if BLOQUEADAS.search(texto):
             return False
