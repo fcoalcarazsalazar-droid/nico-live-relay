@@ -248,17 +248,17 @@ class NicoLive:
                   "[vz]split=2[v1][v2];"
                   "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
             if tiene_musica:
-                fc += f";{mezcla}"
-            amap = "[aout]" if tiene_musica else f"{idx_voz}:a"
+                fc += f";{mezcla};[aout]asplit=2[aout1][aout2]"
+            amap_v, amap_h = ("[aout1]", "[aout2]") if tiene_musica else (f"{idx_voz}:a", f"{idx_voz}:a")
             cmd = (entradas + audio_in
                    + ["-filter_complex", fc,
-                      "-map", "[v1]", "-map", amap,
+                      "-map", "[v1]", "-map", amap_v,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
                       "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
                       "-f", "flv", f"{rtmp}/{kv}",
-                      "-map", "[v2out]", "-map", amap,
+                      "-map", "[v2out]", "-map", amap_h,
                       "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
                       "-pix_fmt", "yuv420p", "-r", "15", "-g", "30",
                       "-b:v", "1000k", "-maxrate", "1200k", "-bufsize", "2000k",
