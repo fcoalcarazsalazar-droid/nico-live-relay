@@ -46,7 +46,10 @@ SILENCE_CHUNK = b"\x00" * CHUNK
 
 VOICE = "es-MX-JorgeNeural"
 # Gemini gratis (Google AI Studio). Modelo rápido y barato en tokens.
-GEMINI_MODEL = "gemini-2.0-flash"
+# Nota 2026-12-11: gemini-2.0-flash y gemini-2.5-flash dan 404 con la clave
+# "nico-live" (ya no disponibles para usuarios nuevos); gemini-3.5-flash-lite
+# es el que sí responde con esta clave.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               f"{GEMINI_MODEL}:generateContent")
 
