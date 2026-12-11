@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+Nico en vivo — host de IA en tiempo real para YouTube Live.
+
+Un solo programa en una sola máquina que:
+  1. Lee el chat en vivo de YouTube (pytchat, sin API key).
+  2. Genera una respuesta corta con Gemini (Google AI Studio, plan gratis).
+  3. La dice con Edge TTS, voz es-MX-JorgeNeural (gratis, sin key).
+  4. La transmite a YouTube por RTMP con FFmpeg (imagen fija + audio en vivo),
+     en vertical y horizontal a la vez.
+
+No renderiza archivos de video ni mueve nada entre máquinas: el audio se
+inyecta en vivo al FFmpeg que ya está transmitiendo.
+
+Uso:
+  GEMINI_API_KEY=... YT_KEY_V=... YT_KEY_H=... python3 nico_live.py --video qbRuoIuGOuA
+
+  --video      ID del video/en vivo de YouTube (el chat que se lee).
+  --fondo      Imagen fija de fondo (720x1280). Default: fondo-respuesta-nico.png
+  --rtmp       URL base RTMP de YouTube. Default: rtmp://a.rtmp.youtube.com/live2
+  --solo-vertical  Emite solo el feed vertical (para pruebas).
+  --sin-stream     No emite a YouTube; solo genera audio local (prueba de pipeline).
+
+Las claves (GEMINI_API_KEY, YT_KEY_V, YT_KEY_H) se pasan por variables de
+entorno, nunca se escriben en el código ni en archivos.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import edge_tts
+import pytchat
+
+SAMPLE_RATE = 44100
+CHUNK = 8192  # bytes por escritura (~93 ms de audio mono 16-bit a 44.1k)
+SILENCE_CHUNK = b"\x00" * CHUNK
+
+VOICE = "es-MX-JorgeNeural"
+# Gemini gratis (Google AI Studio). Modelo rápido y barato en tokens.
+GEMINI_MODEL = "gemini-2.0-flash"
+GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
+              f"{GEMINI_MODEL}:generateContent")
+
+SYSTEM_PROMPT = (
+    "Eres Nico, el conductor de un en vivo de YouTube llamado 'Ay Nico', "
+    "un programa de lecciones de pareja para una relación sana, en español mexicano, "
+    "cálido y natural, como si platicaras con un amigo. "
+    "Responde a lo que te pregunta el espectador en 1 o 2 frases cortas y fáciles de entender, "
+    "en primera persona, sin sermones. "
+    "No repitas la pregunta tal cual; retómala con tus palabras. "
+    "No des consejos médicos, legales ni terapia; si alguien pide ayuda seria, "
+    "dile con cariño que busque apoyo profesional. "
+    "No uses groserías. No inventes datos. Termina a veces con una lección corta de una frase."
+)
+
+# Frases espontáneas para que el en vivo no se quede en silencio.
+SPONTANEAS = [
+    "Si acabas de llegar, bienvenido. Aquí hablamos de pareja, de lo que pasa en casa, y yo te contesto en vivo. Comenta de qué discuten en su casa.",
+    "Les recuerdo el tema de hoy: los cuatro jinetes que dañan a la pareja, y sus antídotos. ¿Cuál de los cuatro se les hace más difícil en casa?",
+    "Mientras llega otro comentario, les dejo una idea: en pareja no se trata de quién tiene la razón, se trata de entenderse. ¿Qué opinan?",
+    "Gracias por estar aquí. Si tienes una duda de pareja, escríbela y te la contesto en vivo, con ejemplos de todos los días.",
+]
+
+# Palabras/profanidad que no se contestan.
+BLOQUEADAS = re.compile(r"(http|www\.|\.com|\.mx|tel:|\+?\d[\d\s\-]{7,})", re.I)
+
+
+def nombre_corto(autor):
+    """Nombre corto y natural para saludar (sin @ ni handles largos)."""
+    a = (autor or "").strip().lstrip("@")
+    if not a or a.lower() in ("detrasdeto2", "ay nico"):
+        return ""
+    # Quita sufijos de canal tipo 'enmexico'
+    a = re.sub(r"(enmexico|oficial|mx)$", "", a, flags=re.I)
+    # Primera palabra / hasta 12 caracteres
+    a = re.split(r"[\s_\.]+", a)[0]
+    return a[:12]
+
+
+class NicoLive:
+    def __init__(self, args):
+        self.args = args
+        self.gemini_key = os.environ["GEMINI_API_KEY"]
+        self.audio_q = queue.Queue(maxsize=4000)
+        self.stop = threading.Event()
+        self.ultimo_comentario = time.time()
+        self.ffmpeg = None
+        self.chat = None
+
+    # ---------- LLM (Gemini gratis) ----------
+    def pensar(self, autor, pregunta):
+        nombre = nombre_corto(autor)
+        saludo = f"Saluda a {nombre} por su nombre. " if nombre else ""
+        prompt = (
+            f"{SYSTEM_PROMPT}\n\n"
+            f"{saludo}El espectador escribió: \"{pregunta}\". "
+            "Respóndele sobre ese tema, en primera persona, como Nico, "
+            "en 1 o 2 frases cortas. Empieza retomando su tema con tus palabras."
+        )
+        body = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"maxOutputTokens": 140, "temperature": 0.7},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{GEMINI_URL}?key={self.gemini_key}",
+            data=body, headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    # ---------- TTS ----------
+    async def _tts_async(self, texto, salida):
+        comm = edge_tts.Communicate(texto, VOICE)
+        await comm.save(salida)
+
+    def hablar(self, texto, salida):
+        asyncio.run(self._tts_async(texto, salida))
+
+    def mp3_a_pcm(self, mp3):
+        """Decodifica un mp3 a PCM s16le mono 44.1k y lo devuelve como bytes."""
+        p = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", mp3, "-f", "s16le",
+             "-ar", str(SAMPLE_RATE), "-ac", "1", "-"],
+            capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"ffmpeg no pudo decodificar {mp3}: {p.stderr[:200]}")
+        return p.stdout
+
+    def encolar_audio(self, pcm):
+        """Parte el PCM en chunks y los pone en la cola de audio."""
+        for i in range(0, len(pcm), CHUNK):
+            self.audio_q.put(pcm[i:i + CHUNK])
+
+    # ---------- FFmpeg (stream) ----------
+    def arrancar_ffmpeg(self):
+        fondo = self.args.fondo
+        rtmp = self.args.rtmp
+        kv = os.environ.get("YT_KEY_V", "")
+        kh = os.environ.get("YT_KEY_H", "")
+        if not self.args.sin_stream and not kv:
+            raise SystemExit("Falta YT_KEY_V (clave vertical de YouTube).")
+
+        audio_in = ["-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0"]
+        if self.args.solo_vertical or self.args.sin_stream:
+            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "30", "-i", fondo]
+                   + audio_in
+                   + ["-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                      "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE)])
+            if self.args.sin_stream:
+                cmd += ["-f", "null", "-"]
+            else:
+                cmd += ["-f", "flv", f"{rtmp}/{kv}"]
+        else:
+            if not kh:
+                raise SystemExit("Falta YT_KEY_H (clave horizontal de YouTube).")
+            fc = ("[0:v]split=2[v1][v2];"
+                  "[v2]scale=405:720,pad=1280:720:(ow-iw)/2:(oh-ih)/2[v2out]")
+            cmd = (["ffmpeg", "-re", "-loop", "1", "-framerate", "30", "-i", fondo]
+                   + audio_in
+                   + ["-filter_complex", fc,
+                      "-map", "[v1]", "-map", "1:a",
+                      "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                      "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
+                      "-f", "flv", f"{rtmp}/{kv}",
+                      "-map", "[v2out]", "-map", "1:a",
+                      "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+                      "-pix_fmt", "yuv420p", "-r", "30", "-g", "60",
+                      "-c:a", "aac", "-b:a", "128k", "-ar", str(SAMPLE_RATE),
+                      "-f", "flv", f"{rtmp}/{kh}"])
+        print("FFmpeg:", " ".join(cmd).replace(kv, "***").replace(kh, "***"), flush=True)
+        self.ffmpeg = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        threading.Thread(target=self._vigilar_ffmpeg, daemon=True).start()
+
+    def _vigilar_ffmpeg(self):
+        err = self.ffmpeg.stderr.read().decode("utf-8", "ignore")[-2000:]
+        print("FFmpeg terminó. Último error:", err, flush=True)
+        self.stop.set()
+
+    def escritor_audio(self):
+        """Escribe audio a FFmpeg a ritmo real: silencio si no hay nada que decir."""
+        dur_chunk = CHUNK / (SAMPLE_RATE * 2)
+        while not self.stop.is_set():
+            try:
+                pcm = self.audio_q.get(timeout=0.05)
+            except queue.Empty:
+                pcm = SILENCE_CHUNK
+            t0 = time.time()
+            try:
+                self.ffmpeg.stdin.write(pcm)
+                self.ffmpeg.stdin.flush()
+            except (BrokenPipeError, OSError):
+                print("Tubería de audio rota; FFmpeg ya no recibe.", flush=True)
+                self.stop.set()
+                return
+            dt = time.time() - t0
+            if dt < dur_chunk:
+                time.sleep(dur_chunk - dt)
+
+    # ---------- Chat ----------
+    def debe_contestar(self, autor, texto):
+        if not texto or len(texto) > 200:
+            return False
+        if autor and autor.lower().lstrip("@") in ("detrasdeto2", "ay nico"):
+            return False
+        if BLOQUEADAS.search(texto):
+            return False
+        return True
+
+    def contestar(self, autor, texto):
+        t0 = time.time()
+        try:
+            respuesta = self.pensar(autor, texto)
+        except Exception as e:
+            print(f"Gemini falló: {e}", flush=True)
+            return
+        print(f"[{time.time()-t0:.1f}s] {autor}: {texto} -> Nico: {respuesta}", flush=True)
+        mp3 = "/tmp/nico-respuesta.mp3"
+        try:
+            self.hablar(respuesta, mp3)
+            pcm = self.mp3_a_pcm(mp3)
+        except Exception as e:
+            print(f"TTS falló: {e}", flush=True)
+            return
+        self.encolar_audio(pcm)
+        print(f"Respuesta en cola ({len(pcm)/(SAMPLE_RATE*2):.1f}s de audio). "
+              f"Total desde el comentario: {time.time()-t0:.1f}s", flush=True)
+
+    def espontanea(self):
+        texto = SPONTANEAS[int(time.time()) % len(SPONTANEAS)]
+        print(f"Espontánea: {texto}", flush=True)
+        mp3 = "/tmp/nico-espontanea.mp3"
+        try:
+            self.hablar(texto, mp3)
+            self.encolar_audio(self.mp3_a_pcm(mp3))
+        except Exception as e:
+            print(f"TTS espontánea falló: {e}", flush=True)
+
+    # ---------- Bucle principal ----------
+    def run(self):
+        if "GEMINI_API_KEY" not in os.environ:
+            raise SystemExit("Falta GEMINI_API_KEY.")
+        self.arrancar_ffmpeg()
+        threading.Thread(target=self.escritor_audio, daemon=True).start()
+
+        self.chat = pytchat.create(video_id=self.args.video)
+        print(f"Leyendo chat del video {self.args.video}...", flush=True)
+        # Saludo inicial
+        self.espontanea()
+
+        while not self.stop.is_set():
+            if not self.chat.is_alive():
+                print("El chat ya no está vivo (en vivo terminado).", flush=True)
+                break
+            for c in self.chat.get().sync_items():
+                self.ultimo_comentario = time.time()
+                autor = getattr(c, "author", None)
+                nombre = getattr(autor, "name", "") if autor else ""
+                texto = getattr(c, "message", "") or ""
+                print(f"Chat: {nombre}: {texto}", flush=True)
+                if self.debe_contestar(nombre, texto):
+                    self.contestar(nombre, texto)
+            # Anti-silencio: ~75 s sin comentarios
+            if time.time() - self.ultimo_comentario > 75:
+                self.ultimo_comentario = time.time()
+                self.espontanea()
+            time.sleep(1)
+
+        print("Nico Live terminado.", flush=True)
+        try:
+            self.ffmpeg.stdin.close()
+        except Exception:
+            pass
+        self.ffmpeg.terminate()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Nico en vivo — host de IA en tiempo real.")
+    ap.add_argument("--video", required=True, help="ID del video/en vivo de YouTube")
+    ap.add_argument("--fondo", default="fondo-respuesta-nico.png",
+                    help="Imagen fija de fondo (720x1280)")
+    ap.add_argument("--rtmp", default="rtmp://a.rtmp.youtube.com/live2")
+    ap.add_argument("--solo-vertical", action="store_true",
+                    help="Emite solo el feed vertical")
+    ap.add_argument("--sin-stream", action="store_true",
+                    help="No emite a YouTube; solo genera audio (prueba)")
+    args = ap.parse_args()
+    NicoLive(args).run()
+
+
+if __name__ == "__main__":
+    main()
