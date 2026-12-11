@@ -229,24 +229,20 @@ def audio_thread(enc_audio_w, t0, max_frames):
         if not r:
             # Sin audio listo (decoder atorado o cambio de fuente):
             # silencio para que el encoder no se pare esperando audio.
-            try:
-                os.write(enc_audio_w, SILENCE)
-            except OSError:
-                return
-            n += 1
-            target = t0 + n / FPS
-            dt = target - time.monotonic()
-            if dt > 0:
-                time.sleep(dt)
-            continue
-        ab = read_exact(a_r, AUDIO_PER_FRAME)
-        if ab is None:
-            # fin de la fuente (cambio en curso): silencio hasta la nueva
             ab = SILENCE
-            time.sleep(1 / FPS)
-            n += 1
-            continue
-        ab = (ab + SILENCE)[:AUDIO_PER_FRAME]
+        else:
+            # Leer solo lo que haya disponible, SIN esperar el chunk
+            # completo: read_exact se bloquea si el decoder escribió
+            # un trozo parcial y luego se atoró (eso dejó el show
+            # parado 11-dic 17:01 aunque ya existía el select).
+            try:
+                ab = os.read(a_r, AUDIO_PER_FRAME)
+            except OSError:
+                ab = b""
+            if not ab:
+                ab = SILENCE
+            else:
+                ab = (ab + SILENCE)[:AUDIO_PER_FRAME]
         try:
             os.write(enc_audio_w, ab)
         except OSError:
