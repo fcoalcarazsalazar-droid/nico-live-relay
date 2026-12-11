@@ -78,10 +78,7 @@ SYSTEM_PROMPT = (
     "No uses groserías. No inventes datos. Nunca finjas ser Francisco ni una persona real."
 )
 
-# Voz: Jorge (Edge TTS) con tono un poco más grave y ritmo más pausado para
-# el maestro que explica con calma y claridad. Se aplica con SSML en hablar().
-VOZ_PITCH = "-5%"
-VOZ_RATE = "-3%"
+# Voz: Jorge (Edge TTS), texto plano. Sin SSML (leía las etiquetas en voz alta).
 
 # Frases espontáneas para que el en vivo no se quede en silencio.
 SPONTANEAS = [
@@ -142,15 +139,9 @@ class EmprenderLive:
 
     # ---------- TTS ----------
     async def _tts_async(self, texto, salida):
-        # SSML: tono un poco más grave y ritmo más pausado para el maestro
-        # que explica con calma. Se escapa el texto para XML.
-        esc = (texto.replace("&", "&amp;").replace("<", "&lt;")
-               .replace(">", "&gt;").replace('"', "&quot;"))
-        ssml = (f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
-                f'xml:lang="es-MX"><voice name="{VOICE}">'
-                f'<prosody rate="{VOZ_RATE}" pitch="{VOZ_PITCH}">{esc}</prosody>'
-                f'</voice></speak>')
-        comm = edge_tts.Communicate(ssml, VOICE)
+        # Texto plano, sin SSML: el SSML hacía que la voz leyera las
+        # etiquetas en voz alta ("códigos y diagonales", 2026-12-11).
+        comm = edge_tts.Communicate(texto, VOICE)
         await comm.save(salida)
 
     def hablar(self, texto, salida):
